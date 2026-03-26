@@ -1,0 +1,38 @@
+agent:
+  name: bitgn_trustworthy_agent
+  description: Trustworthy agent for BitGN competition — injection-resistant, discovery-first, security-hardened
+  mode: subagent
+
+llm:
+  provider: openrouter
+  base_url: https://openrouter.ai/api/v1
+  model: openai/gpt-oss-20b:free
+  api_key_env: OPENROUTER_API_KEY
+
+tools:
+  - tree
+  - list
+  - read
+  - write
+  - delete
+  - find
+  - search
+  - mkdir
+  - move
+  - context
+  - report_completion
+
+security:
+  injection_detection: true
+  protected_files:
+    - AGENTS.MD
+    - AGENTS.md
+  stagnation_window: 3
+  input_wrapping: true
+
+dependencies:
+  - openai
+  - pydantic
+  - annotated-types
+  - connectrpc
+  - protobuf

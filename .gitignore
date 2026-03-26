@@ -1,0 +1,18 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+venv/
+.bitvenv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+
+# Run logs
+logs/
+
+# IDE
+.idea/

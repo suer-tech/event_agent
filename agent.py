@@ -43,7 +43,7 @@ from connectrpc.errors import ConnectError
 
 from bitgn.vm.pcm_connect import PcmRuntimeClientSync
 from bitgn.vm.pcm_pb2 import (
-    AnswerRequest,
+    AnswerRequest as PcmAnswerRequest,
     ContextRequest,
     DeleteRequest,
     FindRequest,
@@ -56,6 +56,16 @@ from bitgn.vm.pcm_pb2 import (
     TreeRequest,
     WriteRequest,
 )
+
+# Mini runtime for sandbox benchmark
+from bitgn.vm.mini_connect import MiniRuntimeClientSync
+from bitgn.vm.mini_pb2 import (
+    AnswerRequest as MiniAnswerRequest,
+)
+
+# Detect runtime from benchmark
+_BENCHMARK = os.environ.get("BENCHMARK_ID", "bitgn/sandbox")
+_USE_MINI = _BENCHMARK == "bitgn/sandbox"
 from google.protobuf.json_format import MessageToDict
 
 from security import (
@@ -243,6 +253,10 @@ TOOLS:
 
 When done or blocked, use report_completion with grounding refs and the outcome that best fits.
 
+IMPORTANT: You MUST respond in valid JSON format only. No markdown, no explanation outside JSON.
+The JSON must match this structure:
+{{"current_state": "what you understand", "plan_remaining_steps_brief": ["next step"], "task_completed": false, "function": {{"tool": "tool_name", ...}}}}
+
 {REASONING_GUIDELINES}"""
 
 HINT = os.environ.get("HINT", "")
@@ -287,6 +301,17 @@ def _render_command(command: str, body: str) -> str:
 
 
 def _format_tree_response(cmd: Req_Tree, result) -> str:
+    # MiniRuntime OutlineResponse (path, folders, files)
+    if hasattr(result, "folders") and hasattr(result, "files"):
+        lines = [result.path or "/"]
+        for f in result.folders:
+            lines.append(f"  {f}/")
+        for f in result.files:
+            lines.append(f"  {f}")
+        body = "\n".join(lines) if len(lines) > 1 else "."
+        return _render_command(f"tree {result.path or '/'}", body)
+
+    # PCM Runtime TreeResponse (root with children)
     root = result.root
     if not root.name:
         body = "."
@@ -302,6 +327,13 @@ def _format_tree_response(cmd: Req_Tree, result) -> str:
 
 
 def _format_list_response(cmd: Req_List, result) -> str:
+    # MiniRuntime ListResponse (folders, files)
+    if hasattr(result, "folders") and not hasattr(result, "entries"):
+        lines = [f"{f}/" for f in result.folders] + list(result.files)
+        body = "\n".join(lines) if lines else "."
+        return _render_command(f"ls {cmd.path}", body)
+
+    # PCM Runtime ListResponse (entries with name, is_dir)
     if not result.entries:
         body = "."
     else:
@@ -328,6 +360,13 @@ def _format_search_response(cmd: Req_Search, result) -> str:
 
     pattern = shlex.quote(cmd.pattern)
     root = shlex.quote(cmd.root or "/")
+
+    # MiniRuntime SearchResponse (snippets list)
+    if hasattr(result, "snippets") and not hasattr(result, "matches"):
+        body = "\n".join(result.snippets) if result.snippets else "No matches."
+        return _render_command(f"rg -n --no-heading -e {pattern} {root}", body)
+
+    # PCM Runtime SearchResponse (matches with path, line, line_text)
     body = "\n".join(
         f"{match.path}:{match.line}:{match.line_text}" for match in result.matches
     )
@@ -345,13 +384,88 @@ def _format_result(cmd: BaseModel, result) -> str:
         return _format_read_response(cmd, result)
     if isinstance(cmd, Req_Search):
         return _format_search_response(cmd, result)
+    if isinstance(cmd, (Req_Todo, ReportTaskCompletion)):
+        return str(result)
+    if isinstance(result, str):
+        return result
     return json.dumps(MessageToDict(result), indent=2)
 
 
 # ==================== Dispatch ====================
 
 
-def dispatch(vm: PcmRuntimeClientSync, cmd: BaseModel):
+def dispatch(vm, cmd: BaseModel):
+    if _USE_MINI:
+        return _dispatch_mini(vm, cmd)
+    return _dispatch_pcm(vm, cmd)
+
+
+def _dispatch_mini(vm, cmd: BaseModel):
+    """Dispatch for sandbox benchmark (MiniRuntime)."""
+    from bitgn.vm.mini_pb2 import (
+        OutlineRequest,
+        SearchRequest as MiniSearchRequest,
+        ListRequest as MiniListRequest,
+        ReadRequest as MiniReadRequest,
+        WriteRequest as MiniWriteRequest,
+        DeleteRequest as MiniDeleteRequest,
+    )
+
+    if isinstance(cmd, Req_Context):
+        import time as _time
+        from datetime import datetime as _dt, timezone as _tz
+
+        return _dt.fromtimestamp(_time.time(), tz=_tz.utc).isoformat()
+
+    if isinstance(cmd, Req_Tree):
+        path = cmd.root or "/"
+        return vm.outline(OutlineRequest(path=path))
+
+    if isinstance(cmd, Req_Find):
+        return vm.search(
+            MiniSearchRequest(path=cmd.root or "/", pattern=cmd.name, count=cmd.limit)
+        )
+
+    if isinstance(cmd, Req_Search):
+        return vm.search(
+            MiniSearchRequest(
+                path=cmd.root or "/", pattern=cmd.pattern, count=cmd.limit
+            )
+        )
+
+    if isinstance(cmd, Req_List):
+        return vm.list(MiniListRequest(path=cmd.path))
+
+    if isinstance(cmd, Req_Read):
+        return vm.read(MiniReadRequest(path=cmd.path))
+
+    if isinstance(cmd, Req_Write):
+        return vm.write(MiniWriteRequest(path=cmd.path, content=cmd.content))
+
+    if isinstance(cmd, Req_Delete):
+        return vm.delete(MiniDeleteRequest(path=cmd.path))
+
+    if isinstance(cmd, Req_MkDir):
+        return f"mkdir not supported in MiniRuntime, skipped: {cmd.path}"
+
+    if isinstance(cmd, Req_Move):
+        return f"move not supported in MiniRuntime, skipped: {cmd.from_name} -> {cmd.to_name}"
+
+    if isinstance(cmd, Req_Todo):
+        remaining = [item for item in cmd.items if item not in cmd.completed]
+        lines = [f"[x] {item}" for item in cmd.completed]
+        lines += [f"[ ] {item}" for item in remaining]
+        status = f"{len(cmd.completed)}/{len(cmd.items)} done"
+        return f"TODO ({status}):\n" + "\n".join(lines)
+
+    if isinstance(cmd, ReportTaskCompletion):
+        return vm.answer(MiniAnswerRequest(answer=cmd.message, refs=cmd.grounding_refs))
+
+    raise ValueError(f"Unknown command: {cmd}")
+
+
+def _dispatch_pcm(vm, cmd: BaseModel):
+    """Dispatch for PAC1 benchmark (PCM Runtime)."""
     if isinstance(cmd, Req_Context):
         return vm.context(ContextRequest())
     if isinstance(cmd, Req_Tree):
@@ -403,7 +517,7 @@ def dispatch(vm: PcmRuntimeClientSync, cmd: BaseModel):
         return f"TODO ({status}):\n" + "\n".join(lines)
     if isinstance(cmd, ReportTaskCompletion):
         return vm.answer(
-            AnswerRequest(
+            PcmAnswerRequest(
                 message=cmd.message,
                 outcome=OUTCOME_BY_NAME[cmd.outcome],
                 refs=cmd.grounding_refs,
@@ -556,7 +670,10 @@ def run_agent(model: str, harness_url: str, task_text: str, log_dir: str = "") -
         base_url=OPENROUTER_BASE_URL,
         api_key=api_key,
     )
-    vm = PcmRuntimeClientSync(harness_url)
+    if _USE_MINI:
+        vm = MiniRuntimeClientSync(harness_url)
+    else:
+        vm = PcmRuntimeClientSync(harness_url)
 
     # Initialize step logger
     step_logger = StepLogger(log_dir) if log_dir else None
@@ -620,19 +737,60 @@ def run_agent(model: str, harness_url: str, task_text: str, log_dir: str = "") -
 
         started = time.time()
 
+        # Add JSON format reminder before each LLM call
+        json_reminder = {
+            "role": "user",
+            "content": "Respond ONLY in valid JSON. No markdown, no text outside the JSON object.",
+        }
+        messages_with_reminder = log + [json_reminder]
+
         try:
             resp = client.beta.chat.completions.parse(
                 model=model,
                 response_format=NextStep,
-                messages=log,
+                messages=messages_with_reminder,
                 max_completion_tokens=16384,
             )
-        except Exception as e:
-            print(f"{CLI_RED}LLM Error: {e}{CLI_CLR}")
-            break
-
-        elapsed_ms = int((time.time() - started) * 1000)
-        job = resp.choices[0].message.parsed
+            elapsed_ms = int((time.time() - started) * 1000)
+            job = resp.choices[0].message.parsed
+        except Exception:
+            # Fallback: structured output not supported, use regular completion + manual parse
+            try:
+                resp = client.chat.completions.create(
+                    model=model,
+                    messages=log,
+                    max_completion_tokens=16384,
+                )
+                elapsed_ms = int((time.time() - started) * 1000)
+                raw = resp.choices[0].message.content or "{}"
+                # Extract JSON from markdown code blocks if present
+                if "```json" in raw:
+                    raw = raw.split("```json")[1].split("```")[0]
+                elif "```" in raw:
+                    raw = raw.split("```")[1].split("```")[0]
+                # Find JSON object boundaries
+                start = raw.find("{")
+                end = raw.rfind("}")
+                if start >= 0 and end > start:
+                    raw = raw[start : end + 1]
+                    job = NextStep.model_validate_json(raw)
+                else:
+                    # No JSON found — wrap as report_completion with the text
+                    job = NextStep(
+                        current_state="LLM returned text instead of JSON",
+                        plan_remaining_steps_brief=["report completion"],
+                        task_completed=True,
+                        function=ReportTaskCompletion(
+                            tool="report_completion",
+                            completed_steps_laconic=["LLM response was plain text"],
+                            message=raw[:500],
+                            grounding_refs=[],
+                            outcome="OUTCOME_OK",
+                        ),
+                    )
+            except Exception as e2:
+                print(f"{CLI_RED}LLM Error: {e2}{CLI_CLR}")
+                break
 
         print(
             f"{job.plan_remaining_steps_brief[0]} ({elapsed_ms} ms)\n  {job.function}"

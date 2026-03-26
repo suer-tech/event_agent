@@ -27,11 +27,14 @@ from bitgn.harness_pb2 import (
 )
 from connectrpc.errors import ConnectError
 
-from agent import run_agent
+from agent import run_agent, _load_dotenv
+
+# Load .env before reading any config
+_load_dotenv(Path(__file__).parent / ".env")
 
 BITGN_URL = os.getenv("BENCHMARK_HOST") or "https://api.bitgn.com"
 BENCHMARK_ID = os.getenv("BENCHMARK_ID") or "bitgn/sandbox"
-MODEL_ID = os.getenv("MODEL_ID") or "openai/gpt-4.1-2025-04-14"
+MODEL_ID = os.getenv("MODEL_ID", "")
 
 CLI_RED = "\x1b[31m"
 CLI_GREEN = "\x1b[32m"
@@ -43,6 +46,11 @@ CLI_DIM = "\x1b[2m"
 
 
 def main() -> None:
+    if not MODEL_ID:
+        print(f"{CLI_RED}Error: MODEL_ID not set. Add MODEL_ID to .env file.{CLI_CLR}")
+        print(f"Example: MODEL_ID=openai/gpt-4.1-2025-04-14")
+        return
+
     task_filter = os.sys.argv[1:]
 
     run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -97,8 +105,11 @@ def main() -> None:
                     log_dir=str(task_log_dir),
                 )
             except Exception as e:
+                import traceback
+
                 agent_error = str(e)
                 print(f"{CLI_RED}Agent error: {e}{CLI_CLR}")
+                traceback.print_exc()
 
             task_elapsed = time.time() - task_start
             timings.append((t.task_id, task_elapsed))
